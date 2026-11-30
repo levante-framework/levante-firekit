@@ -106,8 +106,15 @@ export async function retryOnPermissionDenied(operation: () => Promise<void>, re
     if (!(error instanceof FirebaseError) || error.code !== 'permission-denied') {
       throw error;
     }
+    console.warn('[writeTrial] permission-denied; forcing token refresh and retrying');
     await refreshAuth();
-    await operation();
+    try {
+      await operation();
+      console.warn('[writeTrial] retry after token refresh succeeded');
+    } catch (retryError) {
+      console.warn('[writeTrial] retry after token refresh still failed', retryError);
+      throw retryError;
+    }
   }
 }
 
