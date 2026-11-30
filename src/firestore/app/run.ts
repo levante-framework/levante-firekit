@@ -99,6 +99,18 @@ const castToTheta = (value: ThetaValue) => {
   return value as number;
 };
 
+/**
+ * Runs `operation`, and if it fails with `permission-denied`, refreshes the auth
+ * token and retries exactly once.
+ *
+ * IMPORTANT: this must stay restricted to `permission-denied` only. A
+ * `permission-denied` is a server-side rules rejection, which guarantees the
+ * write was NOT committed, so retrying applies the operation exactly once. Trial
+ * writes use relative `increment()` score updates, so retrying on an ambiguous
+ * error (e.g. `unavailable`/`deadline-exceeded`, where the commit may have
+ * landed but the ack was lost) could double-count scores and silently corrupt
+ * data. Do not widen this to other error codes.
+ */
 export async function retryOnPermissionDenied(operation: () => Promise<void>, refreshAuth: () => Promise<void>) {
   try {
     await operation();
