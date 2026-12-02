@@ -4,8 +4,6 @@ import {
   AuthError,
   EmailAuthProvider,
   GoogleAuthProvider,
-  OAuthProvider,
-  ProviderId,
   createUserWithEmailAndPassword,
   fetchSignInMethodsForEmail,
   getIdToken,
@@ -44,9 +42,6 @@ import { RoarTaskVariant, FirestoreVariantData, FirestoreTaskData, TaskVariantBa
 
 enum AuthProviderType {
   GOOGLE = 'google',
-  EMAIL = 'email',
-  USERNAME = 'username',
-  PASSWORD = 'password',
 }
 
 interface CurrentAssignments {
@@ -111,7 +106,6 @@ export interface Emulators {
 export class RoarFirekit {
   admin?: FirebaseProject;
   currentAssignments?: CurrentAssignments;
-  oAuthAccessToken?: string;
   roarAppUserInfo?: UserInput;
   roarConfig: RoarConfig;
   emulatorConfig?: Emulators;
@@ -119,8 +113,6 @@ export class RoarFirekit {
   listenerUpdateCallback: (...args: unknown[]) => void;
   private _adminTokenListener?: Unsubscribe;
   private _authPersistence: AuthPersistence;
-  private _identityProviderType?: AuthProviderType;
-  private _identityProviderId?: string;
   private _idTokenReceived?: boolean;
   private _idTokens: { admin?: string; app?: string };
   private _initialized: boolean;
@@ -160,19 +152,11 @@ export class RoarFirekit {
     this.listenerUpdateCallback = listenerUpdateCallback ?? (() => {});
   }
 
-  private _getProviderIds() {
-    return {
-      ...ProviderId,
-      ROAR_ADMIN_PROJECT: `oidc.${this.roarConfig.admin.projectId}`,
-    };
-  }
-
   private _scrubAuthProperties() {
     this.userData = undefined;
     this.roarAppUserInfo = undefined;
     this._superAdmin = undefined;
     this.currentAssignments = undefined;
-    this.oAuthAccessToken = undefined;
     this._adminTokenListener = undefined;
     this._idTokens = {};
   }
@@ -323,49 +307,6 @@ export class RoarFirekit {
   }
 
   /**
-   * Sets the UID custom claims for the admin and assessment UIDs in the Firebase projects.
-   *
-   * This method is responsible for associating the admin and assessment UIDs in the Firebase projects.
-   * It calls the setUidClaims cloud function in the admin Firebase project.
-   * If the cloud function execution is successful, it refreshes the ID tokens for both projects.
-   *
-   * @returns {Promise<any>} - A promise that resolves with the result of the setUidClaims cloud function execution.
-   * @param {object} input - An object containing the required parameters
-   * @param {string} input.identityProviderId - The identity provider ID for the user (optional).
-   * @param {AuthProviderType} input.identityProviderType - The type of the identity provider (optional).
-   * @throws {Error} - If the setUidClaims cloud function execution fails, an Error is thrown.
-   */
-  private async _setUidCustomClaims({
-    identityProviderId = undefined,
-    identityProviderType = undefined,
-  }: {
-    identityProviderId?: string;
-    identityProviderType?: AuthProviderType;
-  } = {}) {
-    this.verboseLog('Entry point to setUidCustomClaims');
-    this._verifyAuthentication();
-
-    this.verboseLog('Calling cloud function for setUidClaims');
-    const setUidClaims = httpsCallable(this.admin!.functions, 'setUidClaims');
-    const result = await setUidClaims({
-      identityProviderId,
-      identityProviderType,
-    });
-    this.verboseLog('setUidClaims returned with result', result);
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    if (_get(result.data as any, 'status') !== 'ok') {
-      this.verboseLog('Error in calling setUidClaims cloud function', result.data);
-      throw new Error('Failed to set UIDs in the admin and assessment Firebase projects.');
-    }
-
-    await this.forceIdTokenRefresh();
-
-    this.verboseLog('Returning result from setUidCustomClaims', result);
-    return result;
-  }
-
-  /**
    * Checks if the given email address is available for a new user registration.
    *
    * This method verifies if the given email address is not already associated with
@@ -411,9 +352,9 @@ export class RoarFirekit {
   /**
    * Registers a new user with the provided email and password.
    *
-   * This method creates a new user in both the admin and assessment Firebase projects.
-   * It first creates the user in the admin project and then in the assessment project.
-   * After successful user creation, it sets the UID custom claims by calling the `_setUidCustomClaims` method.
+   * This method creates a new user in the admin Firebase project. The user's
+   * Auth claims are stamped at creation time, so the resulting ID token already
+   * carries them once Firebase Auth resolves.
    *
    * @param {object} params - The parameters for registering a new user.
    * @param {string} params.email - The email address of the new user.
@@ -423,25 +364,20 @@ export class RoarFirekit {
    */
   async registerWithEmailAndPassword({ email, password }: { email: string; password: string }) {
     this._verifyInit();
-    return createUserWithEmailAndPassword(this.admin!.auth, email, password)
-      .then(() => {
-        this._identityProviderType = AuthProviderType.EMAIL;
-        return this._setUidCustomClaims();
-      })
-      .catch((error: AuthError) => {
-        console.log('Error creating user', error);
-        console.log(error.code);
-        console.log(error.message);
-        throw error;
-      });
+    return createUserWithEmailAndPassword(this.admin!.auth, email, password).catch((error: AuthError) => {
+      console.log('Error creating user', error);
+      console.log(error.code);
+      console.log(error.message);
+      throw error;
+    });
   }
 
   /**
    * Initiates a login process using an email and password.
    *
-   * This method signs in the user with the provided email and password in both the admin and assessment Firebase projects.
-   * It first signs in the user in the admin project and then in the assessment project. After successful sign-in, it sets
-   * the UID custom claims by calling the `_setUidCustomClaims` method.
+   * This method signs in the user with the provided email and password in the
+   * admin Firebase project. The resulting ID token already carries the Auth
+   * claims stamped when the user was created.
    *
    * @param {object} params - The parameters for initiating the login process.
    * @param {string} params.email - The email address of the user.
@@ -451,17 +387,10 @@ export class RoarFirekit {
    */
   async logInWithEmailAndPassword({ email, password }: { email: string; password: string }) {
     this._verifyInit();
-    return signInWithEmailAndPassword(this.admin!.auth, email, password)
-      .then(async () => {
-        this._identityProviderType = AuthProviderType.EMAIL;
-      })
-      .then(() => {
-        return this._setUidCustomClaims();
-      })
-      .catch((error: AuthError) => {
-        console.error('Error signing in', error);
-        throw error;
-      });
+    return signInWithEmailAndPassword(this.admin!.auth, email, password).catch((error: AuthError) => {
+      console.error('Error signing in', error);
+      throw error;
+    });
   }
 
   /**
@@ -528,52 +457,21 @@ export class RoarFirekit {
 
   async signInWithEmailLink({ email, emailLink }: { email: string; emailLink: string }) {
     this._verifyInit();
-    return signInWithEmailLink(this.admin!.auth, email, emailLink)
-      .then(async (userCredential) => {
-        this._identityProviderType = AuthProviderType.EMAIL;
-        const roarProviderIds = this._getProviderIds();
-        const roarAdminProvider = new OAuthProvider(roarProviderIds.ROAR_ADMIN_PROJECT);
-        const roarAdminIdToken = await getIdToken(userCredential.user);
-        const roarAdminCredential = roarAdminProvider.credential({
-          idToken: roarAdminIdToken,
-        });
-        return roarAdminCredential;
-      })
-      .then((credential) => {
-        if (credential) {
-          return this._setUidCustomClaims();
-        }
-      });
+    return signInWithEmailLink(this.admin!.auth, email, emailLink);
   }
 
   /**
    * Handle the sign-in process in a popup window.
    *
-   * This method handles the sign-in process in a popup window from from an
-   * external identity provider.  It retrieves the user's credentials from the
-   * popup result and authenticates the user to the admin Firebase project
-   * using these credentials.
-   *
-   * The identity provider token is generally mean to be one-time use only.
-   * Because of this, the external identity provider's credential cannot be
-   * reused in the assessment project. To authenticate into the assessment
-   * project, we ask the admin Firebase project itself to mint a new credential
-   * for the assessment project. Thus, the external identity providers are used
-   * only in the admin Firebase project. And the admin Firebase project acts as
-   * an "external" identity provider for the assessment project.
-   *
-   * Therefore, the workflow for this method is as follows:
-   * 1. Authenticate into the external provider using a popup window.
-   * 2. Retrieve the external identity provider's credential from the popup result.
-   * 3. Authenticate into the admin Firebase project with this credential.
-   * 4. Generate a new "external" credential from the admin Firebase project.
-   * 5. Authenticate into the assessment Firebase project with the admin project's "external" credential.
-   * 6. Set UID custom claims by calling setUidCustomClaims().
+   * This method authenticates the user to the admin Firebase project via a
+   * popup from an external identity provider. The resulting ID token already
+   * carries the Auth claims stamped when the user was created.
    *
    * @param {AuthProviderType} provider - The authentication provider to use. It can be one of the following:
    * - AuthProviderType.GOOGLE
    *
-   * @returns {Promise<UserCredential | null>} - A promise that resolves with the user's credential or null.
+   * @returns {Promise<UserCredential | null>} - A promise that resolves with the user's credential, or null if the
+   * popup was cancelled or closed by the user.
    */
   async signInWithPopup(provider: AuthProviderType) {
     this._verifyInit();
@@ -591,32 +489,10 @@ export class RoarFirekit {
       if (!allowedErrors.includes(error.code)) {
         throw error;
       }
+      return null;
     };
 
-    let _oAuthAccessToken: string | undefined;
-
-    return signInWithPopup(this.admin!.auth, authProvider)
-      .then(async (adminUserCredential) => {
-        this._identityProviderType = provider;
-
-        if (provider === AuthProviderType.GOOGLE) {
-          const credential = GoogleAuthProvider.credentialFromResult(adminUserCredential);
-          // This gives you a Google Access Token. You can use it to access Google APIs.
-          // TODO: Find a way to put this in the onAuthStateChanged handler
-          _oAuthAccessToken = credential?.accessToken;
-          return credential;
-        }
-      })
-      .catch(swallowAllowedErrors)
-      .then((credential) => {
-        if (credential) {
-          const claimsParams = {
-            identityProviderId: this._identityProviderId,
-            identityProviderType: this._identityProviderType,
-          };
-          return this._setUidCustomClaims(claimsParams);
-        }
-      });
+    return signInWithPopup(this.admin!.auth, authProvider).catch(swallowAllowedErrors);
   }
 
   /**
@@ -665,30 +541,14 @@ export class RoarFirekit {
   /**
    * Handle the sign-in process from a redirect result.
    *
-   * This method handles the sign-in process after a user has been redirected
-   * from an external identity provider.  It retrieves the user's credentials
-   * from the redirect result and authenticates the user to the admin Firebase
-   * project using the credentials.
-   *
-   * The identity provider token is generally mean to be one-time use only.
-   * Because of this, the external identity provider's credential cannot be
-   * reused in the assessment project. To authenticate into the assessment
-   * project, we ask the admin Firebase project itself to mint a new credential
-   * for the assessment project. Thus, the external identity providers are used
-   * only in the admin Firebase project. And the admin Firebase project acts as
-   * an "external" identity provider for the assessment project.
-   *
-   * Therefore, the workflow for this method is as follows:
-   * 1. Get the redirect result from the admin Firebase project.
-   * 2. Retrieve the external identity provider's credential from the redirect result.
-   * 3. Authenticate into the admin Firebase project with this credential.
-   * 4. Generate a new "external" credential from the admin Firebase project.
-   * 5. Authenticate into the assessment Firebase project with the admin project's "external" credential.
-   * 6. Set UID custom claims by calling setUidCustomClaims().
+   * This method retrieves the redirect result for the admin Firebase project
+   * after a user has been redirected back from an external identity provider.
+   * The resulting ID token already carries the Auth claims stamped when the
+   * user was created.
    *
    * @param {() => void} enableCookiesCallback - A callback function to be invoked when the enable cookies error occurs.
-   * @returns {Promise<{ status: 'ok' } | null>} - A promise that resolves with an object containing the status 'ok' if the sign-in is successful,
-   * or resolves with null if the sign-in is not successful.
+   * @returns {Promise<UserCredential | null>} - A promise that resolves with the user's credential, or null if no
+   * redirect sign-in was pending.
    */
   async signInFromRedirectResult(enableCookiesCallback: () => void) {
     this._verifyInit();
@@ -702,49 +562,11 @@ export class RoarFirekit {
         this.verboseLog('It was not the known enableCookies error', error);
         throw error;
       }
+      return null;
     };
 
-    let oAuthAccessToken: string | undefined;
-    let authProvider: AuthProviderType | undefined;
-
     this.verboseLog('calling getRedirect result from signInFromRedirect');
-    return getRedirectResult(this.admin!.auth)
-      .then(async (adminUserCredential) => {
-        this.verboseLog('Then block for getRedirectResult');
-        if (adminUserCredential !== null) {
-          this.verboseLog('adminUserCredential is not null');
-          const providerId = adminUserCredential.providerId;
-          const roarProviderIds = this._getProviderIds();
-          this.verboseLog('providerId is', providerId);
-          this.verboseLog('roarProviderIds are', roarProviderIds);
-          if (providerId === roarProviderIds.GOOGLE) {
-            this.verboseLog('ProviderId is google, calling credentialFromResult with ', adminUserCredential);
-            const credential = GoogleAuthProvider.credentialFromResult(adminUserCredential);
-            // This gives you a Google Access Token. You can use it to access Google APIs.
-            // TODO: Find a way to put this in the onAuthStateChanged handler
-            authProvider = AuthProviderType.GOOGLE;
-            this._identityProviderType = authProvider;
-            oAuthAccessToken = credential?.accessToken;
-            this.verboseLog('oAuthAccessToken = ', oAuthAccessToken);
-            this.verboseLog('returning credential from first .then() ->', credential);
-            return credential;
-          }
-        }
-        return null;
-      })
-      .catch(catchEnableCookiesError)
-      .then((credential) => {
-        this.verboseLog('Attempting to set uid custom claims using credential', credential);
-        if (credential) {
-          this.verboseLog('Calling setUidCustomClaims with creds', credential);
-          const claimsParams = {
-            identityProviderId: this._identityProviderId,
-            identityProviderType: this._identityProviderType,
-          };
-          return this._setUidCustomClaims(claimsParams);
-        }
-        return null;
-      });
+    return getRedirectResult(this.admin!.auth).catch(catchEnableCookiesError);
   }
 
   /**
