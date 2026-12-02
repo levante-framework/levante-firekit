@@ -1,5 +1,7 @@
+import type { CoarseLocation } from '@levante-framework/levante-zod';
 import { onAuthStateChanged } from 'firebase/auth';
 import { updateDoc, arrayRemove, arrayUnion } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import { ref, getDownloadURL } from 'firebase/storage';
 import { ComputedScores, RawScores, RoarRun, StopReason } from './run';
 import { TaskVariantForAssessment, RoarTaskVariant } from './task';
@@ -125,13 +127,12 @@ export class RoarAppkit {
    * @param {object} input
    * @param {string[]} input.tasks - The tasks to be added to the user doc
    * @param {string[]} input.variants - The variants to be added to the user doc
-   * @param {CoarseLocation} input.location - The user's location
    * @param {string} input.assessmentPid - The assessment PID of the user
    * @param {*} input.userMetadata - Any additional user metadata
    * @method
    * @async
    */
-  async updateUser({ tasks, variants, location, assessmentPid, ...userMetadata }: UserUpdateInput): Promise<void> {
+  async updateUser({ tasks, variants, assessmentPid, ...userMetadata }: UserUpdateInput): Promise<void> {
     if (!this._initialized) {
       await this._init();
     }
@@ -140,7 +141,29 @@ export class RoarAppkit {
       throw new Error('User must be authenticated to update their own data.');
     }
 
-    return await this.user!.updateUser({ tasks, variants, assessmentPid, location, ...userMetadata });
+    return await this.user!.updateUser({ tasks, variants, assessmentPid, ...userMetadata });
+  }
+
+  /**
+   * Store the participant's coarse location. The callable checks the signed-in
+   * user and `CoarseLocationSchema`, then writes `users/{uid}.location`.
+   * A client update of that field is rejected by the Firestore rules.
+   */
+  async setUserLocation(location: CoarseLocation): Promise<void> {
+    if (!this._initialized) {
+      await this._init();
+    }
+
+    if (!this.authenticated) {
+      throw new Error('User must be authenticated to update their own data.');
+    }
+
+    const setUserLocationCallable = httpsCallable(this.firebaseProject!.functions, 'setUserLocation');
+    await setUserLocationCallable({ location });
+
+    if (this.user?.userData) {
+      this.user.userData.location = location;
+    }
   }
 
   /**
