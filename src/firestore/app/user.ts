@@ -148,7 +148,7 @@ export class RoarAppUser {
    * @async
    */
   async updateUser({ tasks, variants, location, assessmentPid, ...userMetadata }: UserUpdateInput): Promise<void> {
-    this.checkUserExists();
+    await this.checkUserExists();
 
     const userData: FirestoreUserUpdate = {
       lastUpdated: serverTimestamp(),
