@@ -562,6 +562,7 @@ export class RoarFirekit {
         this.verboseLog('It was not the known enableCookies error', error);
         throw error;
       }
+      return null;
     };
 
     this.verboseLog('calling getRedirect result from signInFromRedirect');
