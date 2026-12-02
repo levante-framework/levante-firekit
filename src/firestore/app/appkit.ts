@@ -1,7 +1,7 @@
 import { onAuthStateChanged } from 'firebase/auth';
 import { updateDoc, arrayRemove, arrayUnion } from 'firebase/firestore';
 import { ref, getDownloadURL } from 'firebase/storage';
-import { ComputedScores, RawScores, RoarRun } from './run';
+import { ComputedScores, RawScores, RoarRun, StopReason } from './run';
 import { TaskVariantForAssessment, RoarTaskVariant } from './task';
 import { UserInfo, UserUpdateInput, RoarAppUser } from './user';
 import { FirebaseProject, OrgLists } from '../../interfaces';
@@ -125,12 +125,13 @@ export class RoarAppkit {
    * @param {object} input
    * @param {string[]} input.tasks - The tasks to be added to the user doc
    * @param {string[]} input.variants - The variants to be added to the user doc
+   * @param {CoarseLocation} input.location - The user's location
    * @param {string} input.assessmentPid - The assessment PID of the user
    * @param {*} input.userMetadata - Any additional user metadata
    * @method
    * @async
    */
-  async updateUser({ tasks, variants, assessmentPid, ...userMetadata }: UserUpdateInput): Promise<void> {
+  async updateUser({ tasks, variants, location, assessmentPid, ...userMetadata }: UserUpdateInput): Promise<void> {
     if (!this._initialized) {
       await this._init();
     }
@@ -139,7 +140,7 @@ export class RoarAppkit {
       throw new Error('User must be authenticated to update their own data.');
     }
 
-    return await this.user!.updateUser({ tasks, variants, assessmentPid, ...userMetadata });
+    return await this.user!.updateUser({ tasks, variants, assessmentPid, location, ...userMetadata });
   }
 
   /**
@@ -336,5 +337,20 @@ export class RoarAppkit {
 
     const storageRef = ref(this.firebaseProject!.storage, filePath);
     return getDownloadURL(storageRef);
+  }
+
+  /**
+   * Persist the `stopReason` field to this run's Firestore document. Throws an
+   * error if the run has not been started yet, or if it has already been aborted
+   * and `stopReason` is anything other than `'taskAbort'`.
+   *
+   * @param stopReason - The reason the run was stopped (see {@link StopReason}).
+   */
+  async updateStopReason(stopReason: StopReason) {
+    if (this._started) {
+      await this.run!.updateStopReason(stopReason);
+    } else {
+      throw new Error('This run has not started. Use the startRun method first.');
+    }
   }
 }

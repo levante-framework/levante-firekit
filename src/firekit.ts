@@ -12,7 +12,6 @@ import {
   getRedirectResult,
   isSignInWithEmailLink,
   linkWithCredential,
-  linkWithPopup,
   linkWithRedirect,
   onAuthStateChanged,
   onIdTokenChanged,
@@ -23,7 +22,6 @@ import {
   signInWithPopup,
   signInWithRedirect,
   signOut,
-  unlink,
 } from 'firebase/auth';
 import {
   Unsubscribe,
@@ -32,17 +30,14 @@ import {
   doc,
   getDoc,
   getDocs,
-  onSnapshot,
   updateDoc,
   setDoc,
   serverTimestamp,
 } from 'firebase/firestore';
 import { httpsCallable, HttpsCallableResult } from 'firebase/functions';
 
-import type { GetSiteOverviewParams, GetSiteOverviewResult } from '@levante-framework/levante-zod';
-
 import { AuthPersistence, MarkRawConfig, initializeFirebaseProject } from './firestore/util';
-import { FirebaseProject, Name, OrgLists, RoarConfig, StartTaskResult, UserDataInAdminDb } from './interfaces';
+import { FirebaseProject, RoarConfig, StartTaskResult, UserDataInAdminDb } from './interfaces';
 import { UserInput } from './firestore/app/user';
 import { RoarAppkit } from './firestore/app/appkit';
 import { RoarTaskVariant, FirestoreVariantData, FirestoreTaskData, TaskVariantBase } from './firestore/app/task';
@@ -52,43 +47,6 @@ enum AuthProviderType {
   EMAIL = 'email',
   USERNAME = 'username',
   PASSWORD = 'password',
-}
-
-interface CreateUserInput {
-  email: string;
-  password?: string;
-  activationCode?: string;
-  dob: string;
-  grade: string;
-  pid?: string;
-  ell_status?: boolean;
-  iep_status?: boolean;
-  frl_status?: boolean;
-  state_id?: string;
-  gender?: string;
-  hispanic_ethnicity?: string;
-  race?: string[];
-  home_language?: string[];
-  name?: {
-    first?: string;
-    middle?: string;
-    last?: string;
-  };
-  username?: string;
-  unenroll?: boolean;
-  schools: { id: string } | null;
-  districts: { id: string } | null;
-  classes: { id: string } | null;
-  families: { id: string } | null;
-  groups: { id: string } | null;
-}
-
-export interface ChildData {
-  email: string;
-  password: string;
-  userData: CreateUserInput;
-  familyId: string;
-  orgCode: string;
 }
 
 interface CurrentAssignments {
@@ -159,9 +117,6 @@ export class RoarFirekit {
   emulatorConfig?: Emulators;
   userData?: UserDataInAdminDb;
   listenerUpdateCallback: (...args: unknown[]) => void;
-  private _admin?: boolean;
-  private _adminClaimsListener?: Unsubscribe;
-  private _adminOrgs?: Record<string, string[]>;
   private _adminTokenListener?: Unsubscribe;
   private _authPersistence: AuthPersistence;
   private _identityProviderType?: AuthProviderType;
@@ -215,11 +170,9 @@ export class RoarFirekit {
   private _scrubAuthProperties() {
     this.userData = undefined;
     this.roarAppUserInfo = undefined;
-    this._adminOrgs = undefined;
     this._superAdmin = undefined;
     this.currentAssignments = undefined;
     this.oAuthAccessToken = undefined;
-    this._adminClaimsListener = undefined;
     this._adminTokenListener = undefined;
     this._idTokens = {};
   }
@@ -241,10 +194,8 @@ export class RoarFirekit {
         if (user) {
           this.verboseLog('admin firebase instance and user are defined');
           this.admin.user = user;
-          this._adminClaimsListener = this._listenToClaims(this.admin);
-          this.verboseLog('adminClaimsListener instance set up using listenToClaims');
           this._adminTokenListener = this._listenToTokenChange(this.admin, 'admin');
-          this.verboseLog('adminTokenListener instance set up using listenToClaims');
+          this.verboseLog('adminTokenListener instance set up using listenToTokenChange');
           this.verboseLog('[admin] Attempting to fire user.getIdToken(), existing token is', this._idTokens.admin);
           user.getIdToken().then((idToken) => {
             this.verboseLog('in .then() for user.getIdToken() with new token', idToken);
@@ -311,76 +262,9 @@ export class RoarFirekit {
     return true;
   }
 
-  private _verifyAdmin() {
-    if (!this.superAdmin && !this._admin) {
-      throw new Error('User is not an administrator.');
-    }
-  }
-
-  /**
-   * Listens for changes in the user's custom claims and updates the internal state accordingly.
-   *
-   * This method sets up a snapshot listener on the user's custom claims document in the admin Firebase project.
-   * When the listener detects changes in the claims, it updates the internal state of the `RoarAuth` instance.
-   * It also refreshes the user's ID token if the claims have been updated.
-   *
-   * @param {FirebaseFirestore.Firestore} firekit.db - The Firestore database instance for the admin Firebase project.
-   * @param {FirebaseAuth.User} firekit.user - The user object for the admin Firebase project.
-   * @returns {FirebaseFirestore.Unsubscribe} - The unsubscribe function to stop listening for changes in the user's custom claims.
-   * @throws {FirebaseError} - If there is an error setting up the snapshot listener.
-   */
-  private _listenToClaims(firekit: FirebaseProject) {
-    this.verboseLog('entry point to listenToClaims');
-    this._verifyInit();
-    if (firekit.user) {
-      this.verboseLog('firekit.user is defined');
-      let unsubscribe;
-      this.verboseLog('About to try setting up the claims listener');
-      try {
-        this.verboseLog('Beginning onSnapshot definition');
-        unsubscribe = onSnapshot(
-          doc(firekit.db, 'userClaims', firekit.user!.uid),
-          async (doc) => {
-            this.verboseLog('In onSnapshot call for listenToClaims');
-            const data = doc.data();
-            this._adminOrgs = data?.claims?.adminOrgs;
-            this._superAdmin = data?.claims?.super_admin;
-
-            if (this.roarConfig.admin.projectId.includes('levante')) {
-              this._admin = data?.claims?.admin || false;
-            }
-
-            this.verboseLog('about to check for existance of data.lastUpdated');
-            if (data?.lastUpdated) {
-              this.verboseLog('lastUpdate exists.');
-              const lastUpdated = new Date(data!.lastUpdated);
-              this.verboseLog(
-                'Checking for firekit.claimsLastUpdated existance or outdated (< lastUpdated from retrieved data)',
-              );
-              if (!firekit.claimsLastUpdated || lastUpdated > firekit.claimsLastUpdated) {
-                this.verboseLog(
-                  "Firekit's last updated either does not exist or is outdated. Await getIdToken and update firekit's claimsLastUpdated field.",
-                );
-                // Update the user's ID token and refresh claimsLastUpdated.
-                await getIdToken(firekit.user!, true);
-                firekit.claimsLastUpdated = lastUpdated;
-              }
-            }
-            this.verboseLog('Call listenerUpdateCallback from listenToClaims');
-            this.listenerUpdateCallback();
-          },
-          (error) => {
-            throw error;
-          },
-        );
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } catch (error: any) {
-        this.verboseLog('Attempt to set up claims listener failed. Error is', error);
-        if (error.code !== 'permission-denied') {
-          throw error;
-        }
-      }
-      return unsubscribe;
+  private _verifySuperAdmin() {
+    if (!this.superAdmin) {
+      throw new Error('User is not a super admin.');
     }
   }
 
@@ -423,6 +307,7 @@ export class RoarFirekit {
           this.verboseLog('user exists, await user.getIdTokenResult(false)');
           const idTokenResult = await user.getIdTokenResult(false);
           this.verboseLog('Returned with token', idTokenResult);
+          this._superAdmin = idTokenResult.claims?.super_admin === true;
           if (_type === 'admin') {
             this.verboseLog('Type is admin, set idTokenRecieved flag');
             this._idTokenReceived = true;
@@ -735,62 +620,6 @@ export class RoarFirekit {
   }
 
   /**
-   * Link the current user with the specified authentication provider using a popup window.
-   *
-   * This method opens a popup window to allow the user to sign in with the specified authentication provider.
-   * It then links the user's account with the current user in both the admin and app Firebase projects.
-   *
-   * @param {AuthProviderType} provider - The authentication provider to link with. It can be one of the following:
-   * - AuthProviderType.GOOGLE
-   *
-   * @returns {Promise<void>} - A promise that resolves when the user is successfully linked with the specified authentication provider.
-   *
-   * @throws {Error} - If the specified provider is not one of the allowed providers, an error is thrown.
-   */
-  async linkAuthProviderWithPopup(provider: AuthProviderType) {
-    this._verifyAuthentication();
-    const allowedProviders = [AuthProviderType.GOOGLE];
-
-    let authProvider;
-    if (provider === AuthProviderType.GOOGLE) {
-      authProvider = new GoogleAuthProvider();
-    } else {
-      throw new Error(`provider must be one of ${allowedProviders.join(', ')}. Received ${provider} instead.`);
-    }
-
-    const allowedErrors = ['auth/cancelled-popup-request', 'auth/popup-closed-by-user'];
-    const swallowAllowedErrors = (error: AuthError) => {
-      if (!allowedErrors.includes(error.code)) {
-        throw error;
-      }
-    };
-
-    let _oAuthAccessToken: string | undefined;
-
-    return linkWithPopup(this.admin!.auth!.currentUser!, authProvider)
-      .then(async (adminUserCredential) => {
-        this._identityProviderType = provider;
-        if (provider === AuthProviderType.GOOGLE) {
-          const credential = GoogleAuthProvider.credentialFromResult(adminUserCredential);
-          // This gives you a Google Access Token. You can use it to access Google APIs.
-          // TODO: Find a way to put this in the onAuthStateChanged handler
-          _oAuthAccessToken = credential?.accessToken;
-          return credential;
-        }
-      })
-      .catch(swallowAllowedErrors)
-      .then((credential) => {
-        if (credential) {
-          const claimsParams = {
-            identityProviderId: this._identityProviderId,
-            identityProviderType: this._identityProviderType,
-          };
-          return this._setUidCustomClaims(claimsParams);
-        }
-      });
-  }
-
-  /**
    * Initiates a redirect sign-in flow with the specified authentication provider.
    *
    * This method triggers a redirect to the authentication provider's sign-in page.
@@ -919,33 +748,6 @@ export class RoarFirekit {
   }
 
   /**
-   * Unlinks the specified authentication provider from the current user.
-   *
-   * This method only unlinks the specified provider from the user in the admin Firebase project.
-   * The roarProciderIds.ROAR_ADMIN_PROJECT provider is maintained in the assessment Firebase project.
-   *
-   * @param {AuthProviderType} provider - The authentication provider to unlink.
-   * It can be one of the following: AuthProviderType.GOOGLE
-   * @returns {Promise<void>} - A promise that resolves when the provider is unlinked.
-   * @throws {Error} - If the provided provider is not one of the allowed providers.
-   */
-  async unlinkAuthProvider(provider: AuthProviderType) {
-    this._verifyAuthentication();
-
-    const allowedProviders = [AuthProviderType.GOOGLE];
-    const roarProviderIds = this._getProviderIds();
-
-    let providerId: string;
-    if (provider === AuthProviderType.GOOGLE) {
-      providerId = roarProviderIds.GOOGLE;
-    } else {
-      throw new Error(`provider must be one of ${allowedProviders.join(', ')}. Received ${provider} instead.`);
-    }
-
-    return unlink(this.admin!.auth!.currentUser!, providerId);
-  }
-
-  /**
    * Sign out the current user from both the assessment (aka app) Firebase project and the admin Firebase project.
    *
    * This method clears the authentication properties and signs out the user from both the app (aka assessment) and admin Firebase projects.
@@ -954,7 +756,6 @@ export class RoarFirekit {
    */
   async signOut() {
     this._verifyAuthentication();
-    if (this._adminClaimsListener) this._adminClaimsListener();
     if (this._adminTokenListener) this._adminTokenListener();
     this._scrubAuthProperties();
     await signOut(this.admin!.auth);
@@ -987,10 +788,6 @@ export class RoarFirekit {
         headers: { Authorization: `Bearer ${this._idTokens.admin}` },
       },
     };
-  }
-
-  public get adminOrgs() {
-    return this._adminOrgs;
   }
 
   public get dbRefs() {
@@ -1091,23 +888,8 @@ export class RoarFirekit {
   }
 
   public async getRoarUid() {
-    const userClaimsRef = doc(this.admin!.db, 'userClaims', this.admin!.user!.uid);
-    const userClaims = await getDoc(userClaimsRef).then((doc) => {
-      if (!doc.exists()) {
-        throw new Error('User claims document does not exist.');
-      }
-      return doc.data();
-    });
-
-    let _roarUid: string | undefined;
-    if (!_isEmpty(userClaims) && userClaims.claims.roarUid) {
-      _roarUid = userClaims.claims.roarUid;
-    } else {
-      _roarUid = this.admin?.user?.uid;
-    }
-
-    this._roarUid = _roarUid;
-    return _roarUid;
+    this._roarUid = this.admin?.user?.uid;
+    return this._roarUid;
   }
 
   async startAssessment(
@@ -1253,30 +1035,6 @@ export class RoarFirekit {
     });
   }
 
-  async createAdministrator(
-    email: string,
-    name: Name,
-    targetOrgs: OrgLists,
-    targetAdminOrgs: OrgLists,
-    isTestData = false,
-  ) {
-    this._verifyAuthentication();
-    this._verifyAdmin();
-
-    const cloudCreateAdministrator = httpsCallable(this.admin!.functions, 'createAdministratorAccount');
-    const adminResponse = await cloudCreateAdministrator({
-      email,
-      name,
-      orgs: targetOrgs,
-      adminOrgs: targetAdminOrgs,
-      isTestData,
-    });
-
-    if (_get(adminResponse.data as string, 'status') !== 'ok') {
-      throw new Error('Failed to create administrator user account.');
-    }
-  }
-
   async createNewPermissionsAdmin(data: unknown) {
     this._verifyAuthentication();
 
@@ -1300,14 +1058,6 @@ export class RoarFirekit {
     if (_get(response.data as string, 'status') !== 'ok') {
       throw new Error('Failed to remove administrator from site.');
     }
-  }
-
-  async getSiteOverview(params: GetSiteOverviewParams): Promise<GetSiteOverviewResult> {
-    this._verifyAuthentication();
-
-    const cloudGetSiteOverview = httpsCallable(this.admin!.functions, 'getSiteOverview');
-    const response = await cloudGetSiteOverview(params);
-    return response.data as GetSiteOverviewResult;
   }
 
   /**
@@ -1360,7 +1110,7 @@ export class RoarFirekit {
 
   async updateTaskOrVariant(updateData: UpdateTaskVariantData) {
     this._verifyAuthentication();
-    this._verifyAdmin();
+    this._verifySuperAdmin();
 
     let docRef;
     let dataType: string;
@@ -1379,18 +1129,6 @@ export class RoarFirekit {
     });
   }
 
-  async createUsers(data: unknown) {
-    this._verifyAuthentication();
-
-    const cloudCreateUsers = httpsCallable(this.admin!.functions, 'createUsers', {
-      // Client default is 70s; must be ≥ Cloud Function timeout or the call fails with deadline-exceeded first.
-      timeout: 540_000,
-    });
-
-    const result = await cloudCreateUsers(data);
-    return result;
-  }
-
   async saveSurveyResponses(surveyResponses: LevanteSurveyResponses) {
     this._verifyAuthentication();
 
@@ -1402,33 +1140,5 @@ export class RoarFirekit {
       console.error('Error saving survey responses in firekit', error);
       throw error;
     }
-  }
-
-  async linkUsers(data: unknown) {
-    this._verifyAuthentication();
-
-    const cloudLinkUsers = httpsCallable(this.admin!.functions, 'linkUsers');
-
-    const result = await cloudLinkUsers(data);
-    return result;
-  }
-
-  // Needs more work. Not being used.
-  async editUsers(
-    users: {
-      uid: string;
-      month: string;
-      year: string;
-      group: string;
-      district: string;
-      school: string;
-      class: string;
-    }[],
-  ) {
-    this._verifyAuthentication();
-
-    const cloudEditUsers = httpsCallable(this.admin!.functions, 'editUsers');
-    const result = await cloudEditUsers({ users });
-    return result;
   }
 }

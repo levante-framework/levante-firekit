@@ -1,3 +1,4 @@
+import { getAuth } from 'firebase/auth';
 import {
   FieldValue,
   arrayUnion,
@@ -97,6 +98,45 @@ const castToTheta = (value: ThetaValue) => {
   }
   return value as number;
 };
+
+/**
+ * Runs `operation`, and if it fails with `permission-denied`, refreshes the auth
+ * token and retries exactly once.
+ *
+ * IMPORTANT: this must stay restricted to `permission-denied` only. A
+ * `permission-denied` is a server-side rules rejection, which guarantees the
+ * write was NOT committed, so retrying applies the operation exactly once. Trial
+ * writes use relative `increment()` score updates, so retrying on an ambiguous
+ * error (e.g. `unavailable`/`deadline-exceeded`, where the commit may have
+ * landed but the ack was lost) could double-count scores and silently corrupt
+ * data. Do not widen this to other error codes.
+ */
+export async function retryOnPermissionDenied(operation: () => Promise<void>, refreshAuth: () => Promise<void>) {
+  try {
+    await operation();
+  } catch (error) {
+    if (!(error instanceof FirebaseError) || error.code !== 'permission-denied') {
+      throw error;
+    }
+    console.warn('[writeTrial] permission-denied; forcing token refresh and retrying');
+    await refreshAuth();
+    try {
+      await operation();
+      console.warn('[writeTrial] retry after token refresh succeeded');
+    } catch (retryError) {
+      console.warn('[writeTrial] retry after token refresh still failed', retryError);
+      throw retryError;
+    }
+  }
+}
+
+export type StopReason =
+  | 'earlyCompletion'
+  | 'errorOut'
+  | 'sufficientTrials'
+  | 'taskAbort'
+  | 'timeOut'
+  | 'experimenterExit';
 
 /**
  * Class representing a ROAR run.
@@ -232,6 +272,7 @@ export class RoarRun {
       timeFinished: null,
       reliable: false,
       userData: userDocData,
+      variantParams: this.task.variantParams,
       // Use conditional spreading to add the testData flag only if it exists on
       // the userDoc and is true.
       // Explaination: We use the && operator to return the object only when
@@ -340,6 +381,13 @@ export class RoarRun {
     this.aborted = true;
   }
 
+  private async refreshIdToken() {
+    const currentUser = getAuth(this.user.db.app).currentUser;
+    if (currentUser) {
+      await currentUser.getIdToken(true);
+    }
+  }
+
   /**
    * Add a new trial to this run on Firestore
    * @method
@@ -391,7 +439,10 @@ export class RoarRun {
     if (!shouldUpdateScores) {
       // Just write the trial, no score updates needed
       try {
-        await setDoc(trialRef, trialDoc);
+        await retryOnPermissionDenied(
+          () => setDoc(trialRef, trialDoc),
+          () => this.refreshIdToken(),
+        );
       } catch (error) {
         console.error('Error writing trial to Firestore:', {
           error,
@@ -521,13 +572,16 @@ export class RoarRun {
       ...dot.dot(fullUpdatePath),
     };
 
-    const batch = writeBatch(this.user.db);
-    batch.set(trialRef, trialDoc);
-    batch.update(this.runRef, removeUndefined(scoreUpdate));
-    batch.update(this.user.userRef, { lastUpdated: serverTimestamp() });
+    const commitTrialBatch = async () => {
+      const batch = writeBatch(this.user.db);
+      batch.set(trialRef, trialDoc);
+      batch.update(this.runRef, removeUndefined(scoreUpdate));
+      batch.update(this.user.userRef, { lastUpdated: serverTimestamp() });
+      await batch.commit();
+    };
 
     try {
-      await batch.commit();
+      await retryOnPermissionDenied(commitTrialBatch, () => this.refreshIdToken());
     } catch (error) {
       // Catch the "Unsupported field value: undefined" error and
       // provide a more helpful error message to the ROAR app developer.
@@ -543,6 +597,25 @@ export class RoarRun {
         );
       }
       throw error;
+    }
+  }
+
+  /**
+   * Persist the `stopReason` field to this run's Firestore document. Throws an
+   * error if the run has not been started yet, or if it has already been aborted
+   * and `stopReason` is anything other than `'taskAbort'`.
+   *
+   * @param stopReason - The reason the run was stopped (see {@link StopReason}).
+   */
+  async updateStopReason(stopReason: StopReason) {
+    if (!this.started) {
+      throw new Error('Run has not been started yet. Use the startRun method first.');
+    } else if (this.aborted && stopReason !== 'taskAbort') {
+      throw new Error(
+        'Run has already been aborted. Only "taskAbort" is allowed as a stop reason after a run has been aborted.',
+      );
+    } else {
+      await updateDoc(this.runRef, { stopReason });
     }
   }
 }
