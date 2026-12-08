@@ -136,7 +136,8 @@ export type StopReason =
   | 'sufficientTrials'
   | 'taskAbort'
   | 'timeOut'
-  | 'experimenterExit';
+  | 'experimenterExit'
+  | 'blockExhausted';
 
 /**
  * Class representing a ROAR run.
