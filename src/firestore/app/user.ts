@@ -11,7 +11,6 @@ import {
 import _extend from 'lodash/extend';
 import { UserType } from '../../interfaces';
 import { removeUndefined } from '../util';
-import type { CoarseLocation } from '@levante-framework/levante-zod';
 
 export interface UserInfo {
   roarUid?: string;
@@ -33,7 +32,6 @@ export interface UserUpdateInput {
   /** These are keys that all users can update */
   tasks?: string[];
   variants?: string[];
-  location?: CoarseLocation;
   assessmentPid?: string;
   [key: string]: unknown;
 }
@@ -43,7 +41,6 @@ interface FirestoreUserUpdate {
   /** These are keys that all users can update */
   tasks?: ReturnType<typeof arrayUnion>;
   variants?: ReturnType<typeof arrayUnion>;
-  location?: CoarseLocation;
   lastUpdated?: ReturnType<typeof serverTimestamp>;
   assessmentPid?: string;
   [key: string]: unknown;
@@ -141,13 +138,12 @@ export class RoarAppUser {
    * @param {object} input
    * @param {string[]} input.tasks - The tasks to be added to the user doc
    * @param {string[]} input.variants - The variants to be added to the user doc
-   * @param {CoarseLocation} input.location - The user's location
    * @param {string} input.assessmentPid - The assessment PID of the user
    * @param {*} input.userMetadata - Any additional user metadata
    * @method
    * @async
    */
-  async updateUser({ tasks, variants, location, assessmentPid, ...userMetadata }: UserUpdateInput): Promise<void> {
+  async updateUser({ tasks, variants, assessmentPid, ...userMetadata }: UserUpdateInput): Promise<void> {
     await this.checkUserExists();
 
     const userData: FirestoreUserUpdate = {
@@ -156,7 +152,6 @@ export class RoarAppUser {
 
     if (tasks) userData.tasks = arrayUnion(...tasks);
     if (variants) userData.variants = arrayUnion(...variants);
-    if (location) userData.location = location;
 
     // NOTE: `assessmentPid` and `userMetadata` are intentionally NOT written to Firestore here.
     // They used to be persisted only via the (now-removed) guest branch. We keep accepting them
@@ -167,7 +162,6 @@ export class RoarAppUser {
       ...userMetadata,
       tasks,
       variants,
-      location,
       assessmentPid,
     });
 
