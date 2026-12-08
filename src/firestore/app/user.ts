@@ -156,7 +156,8 @@ export class RoarAppUser {
     // NOTE: `assessmentPid` and `userMetadata` are intentionally NOT written to Firestore here.
     // They used to be persisted only via the (now-removed) guest branch. We keep accepting them
     // and merge them into local state below so the method signature stays compatible with
-    // @levante-framework/core-tasks. `location` is written by RoarAppkit.setUserLocation.
+    // @levante-framework/core-tasks; removing the params would be a breaking interface change
+    // requiring a coordinated core-tasks PR. Revisit on the next major version bump.
     this.userData = _extend(this.userData, {
       ...userMetadata,
       tasks,
