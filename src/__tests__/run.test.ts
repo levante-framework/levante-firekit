@@ -1,8 +1,14 @@
 import { FirebaseError } from '@firebase/util';
 import { getAuth } from 'firebase/auth';
-import { collection, doc, setDoc } from 'firebase/firestore';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { RoarRun, convertTrialToFirestore, retryOnPermissionDenied } from '../firestore/app/run';
+import { collection, doc, setDoc, writeBatch } from 'firebase/firestore';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ComputedScores,
+  RoarRun,
+  SCORING_TIMEOUT_MS,
+  convertTrialToFirestore,
+  retryOnPermissionDenied,
+} from '../firestore/app/run';
 
 vi.mock('firebase/auth', () => ({
   getAuth: vi.fn(),
@@ -133,5 +139,97 @@ describe('writeTrial trial ref', () => {
     expect(vi.mocked(setDoc).mock.calls[0][0]).toBe(trialRef);
     expect(vi.mocked(setDoc).mock.calls[1][0]).toBe(trialRef);
     expect(getIdToken).toHaveBeenCalledWith(true);
+  });
+});
+
+describe('writeTrial scoring', () => {
+  // Each committed batch, as [trial document, run score update].
+  let commits: [Record<string, unknown>, Record<string, unknown>][];
+  let run: RoarRun;
+
+  const trial = (item: number) => ({ assessment_stage: 'test_response', correct: true, item });
+  const neverSettles = () => new Promise<ComputedScores>(() => undefined);
+  const savedItems = () => commits.map(([trialDoc]) => trialDoc.item);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    commits = [];
+    vi.mocked(collection).mockReturnValue({} as never);
+    vi.mocked(doc).mockReturnValue({ path: 'trial' } as never);
+    vi.mocked(writeBatch).mockImplementation(() => {
+      const set = vi.fn();
+      const update = vi.fn();
+      const commit = async () => {
+        commits.push([set.mock.calls[0][1], update.mock.calls[0][1]]);
+      };
+      return { set, update, commit } as never;
+    });
+
+    run = new RoarRun({
+      user: { db: {}, userRef: {} },
+      task: { taskId: 'pa', taskRef: {} },
+    } as never);
+    run.started = true;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('saves the computed scores with the trial when scoring works', async () => {
+    await run.writeTrial(trial(1), async () => ({ composite: 42 }));
+
+    expect(savedItems()).toEqual([1]);
+    expect(commits[0][1]).toMatchObject({
+      'scores.raw.composite.test.numAttempted': 1,
+      'scores.computed.composite': 42,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('saves the trial and raw scores when scoring fails', async () => {
+    await run.writeTrial(trial(1), () => Promise.reject(new Error('no table')));
+
+    expect(savedItems()).toEqual([1]);
+    expect(commits[0][1]).toHaveProperty(['scores.raw.composite.test.numAttempted'], 1);
+    expect(commits[0][1]).not.toHaveProperty(['scores.computed.composite']);
+  });
+
+  it('saves waiting trials together and in order when scoring never finishes', async () => {
+    const first = run.writeTrial(trial(1), neverSettles);
+    await vi.advanceTimersByTimeAsync(SCORING_TIMEOUT_MS - 1000);
+    const second = run.writeTrial(trial(2), neverSettles);
+    expect(savedItems()).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await Promise.all([first, second]);
+    expect(savedItems()).toEqual([1, 2]);
+
+    // Later trials do not wait at all.
+    const callback = vi.fn(neverSettles);
+    await run.writeTrial(trial(3), callback);
+    expect(savedItems()).toEqual([1, 2, 3]);
+    expect(callback).not.toHaveBeenCalled();
+  });
+
+  it('resumes scoring when a slow callback eventually finishes', async () => {
+    let finishSlowScoring: (scores: ComputedScores) => void = () => undefined;
+    const slow = () => new Promise<ComputedScores>((resolve) => (finishSlowScoring = resolve));
+
+    const first = run.writeTrial(trial(1), slow);
+    await vi.advanceTimersByTimeAsync(SCORING_TIMEOUT_MS);
+    await first;
+
+    finishSlowScoring({ composite: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    await run.writeTrial(trial(2), async () => ({ composite: 2 }));
+
+    expect(savedItems()).toEqual([1, 2]);
+    expect(commits[0][1]).not.toHaveProperty(['scores.computed.composite']);
+    expect(commits[1][1]).toHaveProperty(['scores.computed.composite'], 2);
   });
 });

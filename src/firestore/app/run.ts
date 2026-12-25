@@ -51,6 +51,9 @@ export const convertTrialToFirestore = (trialData: object): object => {
 
 const requiredTrialFields = ['assessment_stage', 'correct'];
 
+/** How long a trial write waits for the task's scoring callback. */
+export const SCORING_TIMEOUT_MS = 5000;
+
 interface SummaryScores {
   thetaEstimate: number | null;
   thetaSE: number | null;
@@ -158,6 +161,8 @@ export class RoarRun {
   testData: boolean;
   demoData: boolean;
   scores: RunScores;
+  private scoringStalled = false;
+  private trialsAwaitingScores = new Set<() => void>();
   /** Create a ROAR run
    * @param {RunInput} input
    * @param {RoarAppUser} input.user - The user running the task
@@ -390,6 +395,49 @@ export class RoarRun {
   }
 
   /**
+   * Run the task's scoring callback without letting it block the trial write.
+   * Resolves to `undefined` if the callback fails or takes too long.
+   *
+   * After a timeout, later trials skip scoring until a pending callback settles.
+   * All waiting trials are released together, in order: the first trial of a
+   * subtask sets its raw counts to 1 and later ones increment them, so an earlier
+   * trial must not be written after a later one.
+   */
+  private async computeScoresWithTimeout(
+    computedScoreCallback: (rawScores: RawScores) => Promise<ComputedScores>,
+  ): Promise<ComputedScores | undefined> {
+    if (this.scoringStalled) return undefined;
+
+    return new Promise((resolve) => {
+      const saveWithoutScores = () => resolve(undefined);
+      this.trialsAwaitingScores.add(saveWithoutScores);
+
+      const timer = setTimeout(() => {
+        // Already released by an earlier trial's timeout.
+        if (!this.trialsAwaitingScores.has(saveWithoutScores)) return;
+        console.error('[writeTrial] scoring timed out; saving trials without computed scores');
+        this.scoringStalled = true;
+        this.trialsAwaitingScores.forEach((release) => release());
+        this.trialsAwaitingScores.clear();
+      }, SCORING_TIMEOUT_MS);
+
+      const score = async () => {
+        try {
+          resolve(await computedScoreCallback(this.scores.raw));
+        } catch (error) {
+          console.error('[writeTrial] scoring failed; saving trial without computed scores', error);
+          resolve(undefined);
+        } finally {
+          clearTimeout(timer);
+          this.trialsAwaitingScores.delete(saveWithoutScores);
+          this.scoringStalled = false;
+        }
+      };
+      void score();
+    });
+  }
+
+  /**
    * Add a new trial to this run on Firestore
    * @method
    * @async
@@ -559,9 +607,15 @@ export class RoarRun {
       };
     }
 
+    let hasComputedScores = true;
     if (computedScoreCallback) {
       // Use the user-provided callback to compute the computed scores.
-      this.scores.computed = await computedScoreCallback(this.scores.raw);
+      const computedScores = await this.computeScoresWithTimeout(computedScoreCallback);
+      if (computedScores) {
+        this.scores.computed = computedScores;
+      } else {
+        hasComputedScores = false;
+      }
     } else {
       // If no computedScoreCallback is provided, we default to
       // numCorrect - numIncorrect for each subtask.
@@ -572,16 +626,18 @@ export class RoarRun {
       });
     }
 
-    // Use dot-object to convert the computed scores into dotted-key/value pairs.
-    const fullUpdatePath = {
-      scores: {
-        computed: this.scores.computed,
-      },
-    };
-    scoreUpdate = {
-      ...scoreUpdate,
-      ...dot.dot(fullUpdatePath),
-    };
+    if (hasComputedScores) {
+      // Use dot-object to convert the computed scores into dotted-key/value pairs.
+      const fullUpdatePath = {
+        scores: {
+          computed: this.scores.computed,
+        },
+      };
+      scoreUpdate = {
+        ...scoreUpdate,
+        ...dot.dot(fullUpdatePath),
+      };
+    }
 
     const commitTrialBatch = async () => {
       const batch = writeBatch(this.user.db);
